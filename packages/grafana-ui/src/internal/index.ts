@@ -130,4 +130,4 @@ export { BrandingContext, useBranding, type BrandingContextValue } from '../comp
 export { DRAWER_INSIDE_ATTRIBUTE } from '../components/Drawer/Drawer';
 
 export { CustomCodeEditor } from '../components/CodeMirror/CodeEditorLazy';
-export type { CustomCodeEditorProps } from '../components/CodeMirror/types';
+export type { CustomCodeEditorProps, CodeMirrorExtension } from '../components/CodeMirror/types';
