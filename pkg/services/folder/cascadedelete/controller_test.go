@@ -9,10 +9,15 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 
 	foldersv1 "github.com/grafana/grafana/apps/folder/pkg/apis/folder/v1"
+	"github.com/grafana/grafana/pkg/apimachinery/identity"
 )
 
 // startController runs a controller against m inside the current synctest bubble, with m delivering
@@ -41,6 +46,428 @@ func run(c *Controller) func() {
 
 func folderObj(name string) *foldersv1.Folder {
 	return &foldersv1.Folder{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: name}}
+}
+
+func pendingObject(name, uid string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "folder.grafana.app/v1", "kind": "PendingFolderDeletion",
+		"metadata": map[string]any{"name": foldersv1.PendingFolderDeletionName(uid), "namespace": testNamespace, "uid": "entry-" + name, "resourceVersion": "7"},
+		"spec":     map[string]any{"folderName": name, "folderUID": uid},
+	}}
+}
+
+func TestController_PendingStartupRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemStore()
+		m.addFolder("a", "", foldersv1.CascadeDeleteFinalizer)
+		m.addFolder("unrelated", "")
+		m.userDelete("a")
+		pending := NewPendingClient(newFake(pendingObject("a", "a-uid")))
+		c := NewController(m, newTestReconciler(m, 100), nil, WithPendingRecovery(pending))
+		initial := folderObj("a")
+		initial.ResourceVersion = "7"
+		c.Handler().OnAdd(initial, true)
+		stop := run(c)
+		defer stop()
+		synctest.Wait()
+		require.False(t, m.exists("a"))
+		require.Zero(t, m.getCount("unrelated"))
+		entry, err := pending.Get(context.Background(), testNamespace, foldersv1.PendingFolderDeletionName("a-uid"))
+		require.NoError(t, err)
+		require.NotNil(t, entry.Spec.DeletionTimestamp)
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		_, err = pending.Get(context.Background(), testNamespace, entry.Name)
+		require.True(t, apierrors.IsNotFound(err))
+	})
+}
+
+func TestController_PendingRetainsAmbiguousAndCleansOldIdentity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemStore()
+		m.addFolder("a", "", foldersv1.CascadeDeleteFinalizer)
+		m.addFolder("replacement", "")
+		pending := NewPendingClient(newFake(pendingObject("a", "a-uid"), pendingObject("replacement", "old-uid")))
+		c := NewController(m, newTestReconciler(m, 100), nil, WithPendingRecovery(pending))
+		stop := run(c)
+		defer stop()
+		synctest.Wait()
+		time.Sleep(15 * time.Minute)
+		synctest.Wait()
+		_, err := pending.Get(context.Background(), testNamespace, foldersv1.PendingFolderDeletionName("a-uid"))
+		require.NoError(t, err)
+		_, err = pending.Get(context.Background(), testNamespace, foldersv1.PendingFolderDeletionName("old-uid"))
+		require.True(t, apierrors.IsNotFound(err))
+		require.True(t, m.exists("replacement"))
+		require.Nil(t, m.get("replacement").DeletionTimestamp)
+		m.userDelete("a") // No event handler: recovery must find this later write.
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		require.False(t, m.exists("a"))
+	})
+}
+
+func TestController_PendingMissingDoesNotBlockOrRepair(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemStore()
+		m.addFolder("a", "", foldersv1.CascadeDeleteFinalizer)
+		pending := NewPendingClient(newFake())
+		c := NewController(m, newTestReconciler(m, 100), nil, WithPendingRecovery(pending))
+		m.handler = c.Handler()
+		stop := run(c)
+		defer stop()
+		m.userDelete("a")
+		synctest.Wait()
+		require.False(t, m.exists("a"))
+		page, err := pending.List(context.Background(), "", "")
+		require.NoError(t, err)
+		require.Empty(t, page.Items)
+	})
+}
+
+func TestController_PendingKeepsEntryWhileOtherFinalizerHoldsFolder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemStore()
+		m.addFolder("a", "", foldersv1.CascadeDeleteFinalizer, otherFinalizer)
+		m.userDelete("a")
+		pending := NewPendingClient(newFake(pendingObject("a", "a-uid")))
+		c := NewController(m, newTestReconciler(m, 100), nil, WithPendingRecovery(pending))
+		stop := run(c)
+		defer func() { stop() }()
+		synctest.Wait()
+		require.Equal(t, []string{otherFinalizer}, m.get("a").Finalizers)
+		stop()
+		c = NewController(m, newTestReconciler(m, 100), nil, WithPendingRecovery(pending))
+		stop = run(c)
+		synctest.Wait()
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		entry, err := pending.Get(context.Background(), testNamespace, foldersv1.PendingFolderDeletionName("a-uid"))
+		require.NoError(t, err)
+		require.NotNil(t, entry.Spec.DeletionTimestamp)
+		m.mu.Lock()
+		delete(m.folders, "a")
+		m.mu.Unlock()
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		_, err = pending.Get(context.Background(), testNamespace, entry.Name)
+		require.True(t, apierrors.IsNotFound(err))
+	})
+}
+
+type pagedPendingStore struct {
+	PendingStore
+	list func(context.Context, string, string) (*foldersv1.PendingFolderDeletionList, error)
+}
+
+func (p pagedPendingStore) List(ctx context.Context, namespace, continuation string) (*foldersv1.PendingFolderDeletionList, error) {
+	return p.list(ctx, namespace, continuation)
+}
+
+func TestController_PendingCaptureFailureDoesNotBlockDeletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemStore()
+		m.addFolder("a", "", foldersv1.CascadeDeleteFinalizer)
+		m.userDelete("a")
+		fake := newFake(pendingObject("a", "a-uid"))
+		fake.PrependReactor("update", "pendingfolderdeletions", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("timestamp update unavailable")
+		})
+		pending := NewPendingClient(fake)
+		c := NewController(m, newTestReconciler(m, 100), nil, WithPendingRecovery(pending))
+		stop := run(c)
+		defer stop()
+		synctest.Wait()
+		require.False(t, m.exists("a"))
+		_, err := pending.Get(context.Background(), testNamespace, foldersv1.PendingFolderDeletionName("a-uid"))
+		require.NoError(t, err, "pending entry remains until completion is observed")
+	})
+}
+
+type folderGetterFunc func(context.Context, string, string) (*foldersv1.Folder, error)
+
+func (f folderGetterFunc) Get(ctx context.Context, namespace, name string) (*foldersv1.Folder, error) {
+	return f(ctx, namespace, name)
+}
+
+type retryPendingStore struct {
+	PendingStore
+	remove func(context.Context, *foldersv1.PendingFolderDeletion) error
+}
+
+func (p retryPendingStore) Remove(ctx context.Context, entry *foldersv1.PendingFolderDeletion) error {
+	return p.remove(ctx, entry)
+}
+
+func TestController_PendingAutomaticallyRetriesReadAndCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fake := newFake(pendingObject("a", "a-uid"))
+		entryReads := 0
+		fake.PrependReactor("get", "pendingfolderdeletions", func(k8stesting.Action) (bool, runtime.Object, error) {
+			entryReads++
+			if entryReads == 1 {
+				return true, nil, errors.New("temporary entry read failure")
+			}
+			return false, nil, nil
+		})
+		pending := NewPendingClient(fake)
+		reads, removals := 0, 0
+		getter := folderGetterFunc(func(context.Context, string, string) (*foldersv1.Folder, error) {
+			reads++
+			if reads == 1 {
+				return nil, errors.New("temporary folder read failure")
+			}
+			return nil, apierrors.NewNotFound(foldersv1.FolderResourceInfo.GroupResource(), "a")
+		})
+		store := retryPendingStore{PendingStore: pending, remove: func(ctx context.Context, entry *foldersv1.PendingFolderDeletion) error {
+			removals++
+			if removals == 1 {
+				return apierrors.NewConflict(pendingGVR.GroupResource(), entry.Name, errors.New("concurrent capture"))
+			}
+			if removals == 2 {
+				return errors.New("temporary remove failure")
+			}
+			return pending.Remove(ctx, entry)
+		}}
+		c := NewController(getter, nil, nil, WithPendingRecovery(store))
+		stop := run(c)
+		defer stop()
+		synctest.Wait()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		_, err := pending.Get(context.Background(), testNamespace, foldersv1.PendingFolderDeletionName("a-uid"))
+		require.True(t, apierrors.IsNotFound(err))
+		require.Equal(t, 4, reads)
+		require.Equal(t, 3, removals)
+	})
+}
+
+func TestController_PendingRetriesFailedPageOnNextScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pending := NewPendingClient(newFake(pendingObject("a", "a-uid"), pendingObject("b", "b-uid")))
+		scans := 0
+		store := pagedPendingStore{PendingStore: pending, list: func(_ context.Context, namespace, continuation string) (*foldersv1.PendingFolderDeletionList, error) {
+			require.Empty(t, namespace)
+			if continuation == "" {
+				scans++
+				return &foldersv1.PendingFolderDeletionList{ListMeta: metav1.ListMeta{Continue: "next"}, Items: []foldersv1.PendingFolderDeletion{{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: foldersv1.PendingFolderDeletionName("a-uid")}}}}, nil
+			}
+			require.Equal(t, "next", continuation)
+			if scans == 1 {
+				return nil, errors.New("second page unavailable")
+			}
+			return &foldersv1.PendingFolderDeletionList{Items: []foldersv1.PendingFolderDeletion{{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: foldersv1.PendingFolderDeletionName("b-uid")}}}}, nil
+		}}
+		c := NewController(newMemStore(), nil, nil, WithPendingRecovery(store))
+		stop := run(c)
+		defer stop()
+		synctest.Wait()
+		_, err := pending.Get(context.Background(), testNamespace, foldersv1.PendingFolderDeletionName("a-uid"))
+		require.True(t, apierrors.IsNotFound(err))
+		_, err = pending.Get(context.Background(), testNamespace, foldersv1.PendingFolderDeletionName("b-uid"))
+		require.NoError(t, err)
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		_, err = pending.Get(context.Background(), testNamespace, foldersv1.PendingFolderDeletionName("b-uid"))
+		require.True(t, apierrors.IsNotFound(err))
+		require.Equal(t, 2, scans)
+	})
+}
+
+func TestController_PendingNamespaceIsolation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := pendingObject("a", "same-uid"), pendingObject("a", "same-uid")
+		b.SetNamespace("org-2")
+		pending := NewPendingClient(newFake(a, b))
+		seen := map[string]int{}
+		getter := folderGetterFunc(func(ctx context.Context, namespace, name string) (*foldersv1.Folder, error) {
+			require.True(t, identity.IsServiceIdentity(ctx))
+			requester, err := identity.GetRequester(ctx)
+			require.NoError(t, err)
+			require.Equal(t, map[string]int64{"default": 1, "org-2": 2}[namespace], requester.GetOrgID())
+			require.Equal(t, "a", name)
+			seen[namespace]++
+			return nil, apierrors.NewNotFound(foldersv1.FolderResourceInfo.GroupResource(), name)
+		})
+		c := NewController(getter, nil, nil, WithPendingRecovery(pending))
+		stop := run(c)
+		defer stop()
+		synctest.Wait()
+		require.Equal(t, map[string]int{"default": 1, "org-2": 1}, seen)
+		page, err := pending.List(context.Background(), "", "")
+		require.NoError(t, err)
+		require.Empty(t, page.Items)
+	})
+}
+
+func TestController_PendingOrdinaryReconcileCapture(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		terminating bool
+		mismatch    bool
+		readError   bool
+	}{
+		{name: "nonterminating"},
+		{name: "terminating", terminating: true},
+		{name: "identity mismatch", terminating: true, mismatch: true},
+		{name: "read error", terminating: true, readError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := newMemStore()
+				m.addFolder("a", "", foldersv1.CascadeDeleteFinalizer, otherFinalizer)
+				if tc.terminating {
+					m.userDelete("a")
+				}
+				obj := pendingObject("a", "a-uid")
+				if tc.mismatch {
+					require.NoError(t, unstructured.SetNestedField(obj.Object, "different-folder", "spec", "folderName"))
+				}
+				fake := newFake(obj)
+				if tc.readError {
+					fake.PrependReactor("get", "pendingfolderdeletions", func(k8stesting.Action) (bool, runtime.Object, error) {
+						return true, nil, errors.New("entry unavailable")
+					})
+				}
+				c := NewController(m, newTestReconciler(m, 100), nil, WithPendingRecovery(NewPendingClient(fake)))
+				defer c.ShutDown()
+				c.queue.Add(testNamespace + "/a")
+				require.True(t, c.processNext(context.Background()))
+				if tc.terminating {
+					require.Equal(t, []string{otherFinalizer}, m.get("a").Finalizers)
+				}
+				if !tc.terminating {
+					require.Empty(t, fake.Actions(), "nonterminating folders must not read pending entries")
+				}
+				stored, err := fake.Tracker().Get(pendingGVR, testNamespace, obj.GetName())
+				require.NoError(t, err)
+				stamp, found, err := unstructured.NestedString(stored.(*unstructured.Unstructured).Object, "spec", "deletionTimestamp")
+				require.NoError(t, err)
+				wantCapture := tc.terminating && !tc.mismatch && !tc.readError
+				require.Equal(t, wantCapture, found)
+				if wantCapture {
+					require.Equal(t, m.get("a").DeletionTimestamp.UTC().Format(time.RFC3339Nano), stamp)
+				}
+			})
+		})
+	}
+}
+
+type stalledPendingStore struct {
+	PendingStore
+	get     func(context.Context, string, string) (*foldersv1.PendingFolderDeletion, error)
+	capture func(context.Context, *foldersv1.PendingFolderDeletion, metav1.Time) error
+}
+
+func (p stalledPendingStore) Get(ctx context.Context, namespace, name string) (*foldersv1.PendingFolderDeletion, error) {
+	return p.get(ctx, namespace, name)
+}
+
+func (p stalledPendingStore) Capture(ctx context.Context, entry *foldersv1.PendingFolderDeletion, stamp metav1.Time) error {
+	return p.capture(ctx, entry, stamp)
+}
+
+func TestController_PendingStalledCaptureBudget(t *testing.T) {
+	for _, path := range []string{"event get", "event capture", "scan capture"} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := newMemStore()
+				m.addFolder("a", "", foldersv1.CascadeDeleteFinalizer)
+				m.userDelete("a")
+				pending := NewPendingClient(newFake(pendingObject("a", "a-uid")))
+				var stalledErr error
+				captures := 0
+				store := stalledPendingStore{PendingStore: pending}
+				store.get = func(ctx context.Context, namespace, name string) (*foldersv1.PendingFolderDeletion, error) {
+					if path == "event get" {
+						<-ctx.Done()
+						stalledErr = ctx.Err()
+						return nil, ctx.Err()
+					}
+					if path == "event capture" {
+						time.Sleep(2 * time.Second)
+					}
+					return pending.Get(ctx, namespace, name)
+				}
+				store.capture = func(ctx context.Context, entry *foldersv1.PendingFolderDeletion, stamp metav1.Time) error {
+					captures++
+					if captures == 1 {
+						<-ctx.Done()
+						stalledErr = ctx.Err()
+						return ctx.Err()
+					}
+					return pending.Capture(ctx, entry, stamp)
+				}
+				c := NewController(m, newTestReconciler(m, 100), nil, WithPendingRecovery(store))
+				defer c.ShutDown()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				key := testNamespace + "/a"
+				if path == "scan capture" {
+					key = pendingQueuePrefix + testNamespace + "/" + foldersv1.PendingFolderDeletionName("a-uid")
+				}
+				c.queue.Add(key)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					c.processNext(ctx)
+				}()
+				synctest.Wait()
+				time.Sleep(5 * time.Second)
+				synctest.Wait()
+				select {
+				case <-done:
+				default:
+					t.Fatal("optional pending work blocked the worker beyond five seconds")
+				}
+				require.ErrorIs(t, stalledErr, context.DeadlineExceeded)
+				require.NoError(t, ctx.Err(), "optional timeout must not cancel cascade context")
+				if path == "scan capture" {
+					require.Equal(t, 1, c.queue.Len(), "capture timeout must still enqueue cascade")
+					c.processNext(ctx)
+				}
+				require.False(t, m.exists("a"))
+			})
+		})
+	}
+}
+
+func TestController_PendingInvalidKeyIsForgotten(t *testing.T) {
+	for _, key := range []string{"pending/default/entry/extra", "pending/unknown/entry", "pending//entry", "pending/default/"} {
+		t.Run(key, func(t *testing.T) {
+			fake := newFake(pendingObject("a", "a-uid"))
+			pending := NewPendingClient(fake)
+			c := NewController(newMemStore(), nil, nil, WithPendingRecovery(pending))
+			defer c.ShutDown()
+			c.queue.Add(key)
+			require.True(t, c.processNext(context.Background()))
+			require.Zero(t, c.queue.NumRequeues(key))
+			require.Empty(t, fake.Actions(), "invalid keys must not access or mutate entries")
+			_, err := pending.Get(context.Background(), testNamespace, foldersv1.PendingFolderDeletionName("a-uid"))
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestController_PendingShutdownCancelsInflightScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started, exited := make(chan struct{}), make(chan struct{})
+		store := pagedPendingStore{list: func(ctx context.Context, _, _ string) (*foldersv1.PendingFolderDeletionList, error) {
+			close(started)
+			<-ctx.Done()
+			close(exited)
+			return nil, ctx.Err()
+		}}
+		c := NewController(newMemStore(), nil, nil, WithPendingRecovery(store))
+		stop := run(c)
+		<-started
+		stop()
+		select {
+		case <-exited:
+		default:
+			t.Fatal("scan still running after shutdown")
+		}
+	})
 }
 
 func TestController_LargeFolderCompletesOverSeveralPasses(t *testing.T) {
