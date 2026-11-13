@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apiserver/pkg/endpoints/handlers/finisher"
 	"k8s.io/apiserver/pkg/registry/rest"
 )
 
@@ -154,7 +155,30 @@ func (s *pendingDeleteStorage) Delete(ctx context.Context, name string, validati
 	// Pin the identity whose intent was recorded, even for an unconditional user delete.
 	uid := f.UID
 	copyOptions.Preconditions.UID = &uid
-	return s.Storage.Delete(ctx, name, validation, copyOptions)
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	// Hooks can detach from the request context. Bound the caller's wait even
+	// when cleanup ignores cancellation, without discarding the recorded intent.
+	type deleteResult struct {
+		object  runtime.Object
+		deleted bool
+		err     error
+	}
+	completed := make(chan deleteResult, 1)
+	_, err = finisher.FinishRequest(ctx, func() (runtime.Object, error) {
+		obj, deleted, err := s.Storage.Delete(ctx, name, validation, copyOptions)
+		completed <- deleteResult{obj, deleted, err}
+		return obj, err
+	})
+	if ctx.Err() != nil {
+		return nil, false, apierrors.NewTimeoutError(ctx.Err().Error(), 0)
+	}
+	select {
+	case result := <-completed:
+		return result.object, result.deleted, result.err
+	default:
+		return nil, false, err
+	}
 }
 
 type pendingCollectionDeleter struct {
