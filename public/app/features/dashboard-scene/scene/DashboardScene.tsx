@@ -20,6 +20,7 @@ import { FlagKeys, getFeatureFlagClient, getPanelPluginMeta } from '@grafana/run
 import {
   type AdHocFilterWithLabels,
   type CancelActivationHandler,
+  type DataRequestFiltersEnricher,
   SceneDataTransformer,
   sceneGraph,
   type SceneObject,
@@ -76,7 +77,6 @@ import {
 import { duplicatePanel } from '../actions/layout/duplicatePanel';
 import { edit } from '../actions/utils/edit';
 import { getValidBiSelection } from '../bi/biSelectionStamp';
-import { type DataRequestFiltersEnricher } from '../bi/scenesShim';
 import { type ComposerSession } from '../composer/ComposerSession';
 import { clearPendingComposerEnterRequest } from '../composer/composerEntryRequests';
 import { getLifecycleBreadcrumbLabel } from '../lifecycle/lifecycle';
